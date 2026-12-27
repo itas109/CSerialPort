@@ -178,9 +178,11 @@ bool CSerialPortWinBase::openPort()
                     comTimeout.WriteTotalTimeoutConstant = 0;
                     SetCommTimeouts(m_handle, &comTimeout);
 
-                    // set comm event
-                    // only need receive event
-                    if (SetCommMask(m_handle, EV_RXCHAR))
+                    if (nullptr == m_overlapMonitor.hEvent)
+                    {
+                        m_lastError = itas109::ErrorInner;
+                    }
+                    else if (SetCommMask(m_handle, EV_RXCHAR)) // only event EV_RXCHAR
                     {
                         m_isEnableReadThread = true;
                         bRet = startReadThread();
@@ -271,6 +273,15 @@ void CSerialPortWinBase::closePort()
     if (isOpen())
     {
         stopReadThread();
+
+        if (m_waitCommEventPending)
+        {
+            // The reader may have exited from a timeout callback without collecting the result.
+            DWORD bytesTransferred = 0;
+            GetOverlappedResult(m_handle, &m_overlapMonitor, &bytesTransferred, TRUE);
+
+            m_waitCommEventPending = false;
+        }
 
         // Discards all characters from the output or input buffer of a specified communications resource. It can
         // also terminate pending read or write operations on the resource.
@@ -500,8 +511,15 @@ void CSerialPortWinBase::beforeStopReadThread()
     // 唤醒等待的线程，避免join()阻塞
     if (INVALID_FILE_HANDLE != m_handle)
     {
-        SetCommMask(m_handle, 0);          // stop WaitCommEvent
-        SetEvent(m_overlapMonitor.hEvent); // stop WaitForSingleObject
+#if _WIN32_WINNT >= 0x0600
+        if (!SetCommMask(m_handle, 0)) // stop WaitCommEvent
+        {
+            CancelIoEx(m_handle, &m_overlapMonitor); // windows vista and above
+        }
+#else
+        SetCommMask(m_handle, 0); // stop WaitCommEvent
+#endif
+        // SetEvent(m_overlapMonitor.hEvent); // stop WaitForSingleObject
     }
 }
 
@@ -567,36 +585,57 @@ unsigned int CSerialPortWinBase::getReadBufferUsedLenNative()
 {
     DWORD dwError = 0;
     COMSTAT comstat;
-    ClearCommError(m_handle, &dwError, &comstat);
-    return (unsigned int)comstat.cbInQue;
+    return ClearCommError(m_handle, &dwError, &comstat) ? (unsigned int)comstat.cbInQue : 0;
 }
 
 int CSerialPortWinBase::waitCommEventNative()
 {
-    m_eventMask = 0;
-    if (FALSE == WaitCommEvent(m_handle, &m_eventMask, &m_overlapMonitor))
+    const auto waitAfterError = [this]()
     {
-        if (ERROR_IO_PENDING == GetLastError())
+        if (m_isEnableReadThread)
         {
-            DWORD waitState = WaitForSingleObject(m_overlapMonitor.hEvent, 0 == m_readIntervalTimeoutMS ? INFINITE : m_readIntervalTimeoutMS);
-            if (WAIT_TIMEOUT == waitState)
-            {
-                return 0; // timeout
-            }
-            else if (WAIT_OBJECT_0 == waitState)
-            {
-                return (m_eventMask & EV_RXCHAR) ? 1 : -1;
-            }
-            else
-            {
-                return -1; // failed
-            }
+            Sleep(10); // 10ms
+        }
+        return -1;
+    };
+
+    if (!m_waitCommEventPending) // first call WaitCommEvent
+    {
+        m_eventMask = 0;
+        ResetEvent(m_overlapMonitor.hEvent);
+
+        if (WaitCommEvent(m_handle, &m_eventMask, &m_overlapMonitor))
+        {
+            return (m_eventMask & EV_RXCHAR) ? 1 : waitAfterError();
         }
 
-        return -1; // failed
+        if (ERROR_IO_PENDING != GetLastError())
+        {
+            return waitAfterError(); // failed
+        }
+
+        m_waitCommEventPending = true; // overlap pending
     }
-    else
+
+    DWORD waitState = WaitForSingleObject(m_overlapMonitor.hEvent, 0 == m_readIntervalTimeoutMS ? INFINITE : m_readIntervalTimeoutMS);
+    if (WAIT_TIMEOUT == waitState)
     {
-        return (m_eventMask & EV_RXCHAR) ? 1 : -1;
+        return 0; // timeout, keep pending
     }
+    else if (WAIT_OBJECT_0 == waitState)
+    {
+        DWORD bytesTransferred = 0;
+        if (GetOverlappedResult(m_handle, &m_overlapMonitor, &bytesTransferred, FALSE)) // get overlap result
+        {
+            m_waitCommEventPending = false; // overlap finished
+            return (m_eventMask & EV_RXCHAR) ? 1 : waitAfterError();
+        }
+        else
+        {
+            m_waitCommEventPending = ERROR_IO_INCOMPLETE == GetLastError();
+            return waitAfterError(); // failed
+        }
+    }
+
+    return waitAfterError(); // failed
 }

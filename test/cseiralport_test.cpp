@@ -38,13 +38,14 @@ public:
         return instance;
     }
 
-    void wait(char *portName, unsigned int &readBufferLen, unsigned int timeoutMS = 100)
+    void wait(char *portName, unsigned int &readBufferLen, unsigned int expectedLen, unsigned int timeoutMS)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMS), [&]
-                          { return m_readBufferLen > 0; }))
+                          { return m_readBufferLen >= expectedLen; }))
         {
             readBufferLen = m_readBufferLen;
+            m_readBufferLen = 0;
             itas109::IUtils::strncpy(portName, m_portName, 256);
         }
         else
@@ -498,25 +499,90 @@ TEST_CASE_FIXTURE(CSerialPortTests, "read_async_5_1")
 
     const char *writeData = "itas109";
     int writeLen = (int)strlen(writeData);
-    m_serialport1.writeData(writeData, writeLen);
+    CHECK_EQ(writeLen, m_serialport1.writeData(writeData, writeLen));
 
-    // wait read event
+    // A single write can arrive in several callbacks. Wait for the whole buffer.
     char portNameNotify[256] = {0};
     unsigned int readBufferLen = 0;
-    ReadEventNotify::getInstance().wait(portNameNotify, readBufferLen, 1000);
+    ReadEventNotify::getInstance().wait(portNameNotify, readBufferLen, writeLen, 1000);
     CHECK(0 == strcmp(portNameNotify, portName2));
     CHECK_EQ(writeLen, readBufferLen);
-
-    // imsleep(50); // TODO: wait async event
 
     int readLen = m_serialport2.getReadBufferUsedLen();
     CHECK_EQ(writeLen, readLen);
 
     char readData[1024] = {0};
-    m_serialport2.readData(readData, 7);
+    CHECK_EQ(writeLen, m_serialport2.readData(readData, writeLen));
+    m_serialport2.close(); // join the reader before destroying the listener
 
     CHECK(0 == strcmp(writeData, readData));
 }
+
+#ifdef _WIN32
+// #110 Keep receiving after idle timeouts and close during a timeout callback.
+TEST_CASE("read_async_5_2_timeout_reopen")
+{
+    struct TimeoutListener : CSerialPortListener
+    {
+        HANDLE received = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+
+        ~TimeoutListener() override
+        {
+            if (received)
+            {
+                CloseHandle(received);
+            }
+        }
+
+        void onReadEvent(const char *, unsigned int) override
+        {
+            SetEvent(received);
+            Sleep(100); // keep the callback active while the test thread closes the port
+        }
+    } listener;
+    REQUIRE(nullptr != listener.received);
+
+    CSerialPort sender, receiver;
+    sender.init(portName1);
+    sender.setOperateMode(SynchronousOperate);
+    receiver.init(portName2);
+    receiver.setReadIntervalTimeout(100);
+    receiver.setMinByteReadNotify(1);
+    receiver.setByteReadBufferFullNotify(10);
+    REQUIRE(0 == receiver.connectReadEvent(&listener));
+    REQUIRE(sender.open());
+
+    for (char sent : {'A', 'B'})
+    {
+        REQUIRE(receiver.open());
+        Sleep(300); // allow multiple idle timeouts before the next byte
+        REQUIRE(1 == sender.writeData(&sent, 1));
+        REQUIRE(WAIT_OBJECT_0 == WaitForSingleObject(listener.received, 2000));
+        char received = 0;
+        REQUIRE(1 == receiver.readData(&received, 1));
+        receiver.close();
+        CHECK_EQ(sent, received);
+    }
+}
+
+// #110 Stop both before the first submission and during an infinite wait.
+TEST_CASE("read_async_5_3_close_infinite_wait")
+{
+    CSerialPort receiver;
+    receiver.init(portName2);
+    receiver.setReadIntervalTimeout(0);
+    for (int i = 0; i < 10; ++i)
+    {
+        REQUIRE(receiver.open());
+        if (i % 2)
+        {
+            Sleep(20);
+        }
+        receiver.close();
+        CHECK_FALSE(receiver.isOpen());
+    }
+}
+#endif
 
 // #6_1 common protocol parse 通用协议帧解析
 TEST_CASE_FIXTURE(CSerialPortTests, "common_protocol_parse_6_1")
@@ -977,5 +1043,5 @@ int main(int argc, char **argv)
     (void)getchar();
 #endif
 
-    return 0;
+    return res;
 }

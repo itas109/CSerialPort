@@ -156,7 +156,7 @@ private:
     unsigned int getReadBufferUsedLenNative() override final;
 
     /**
-     * @brief before stop read thread 停止读取多线程之前的操作
+     * @brief wait comm read event 等待串口读取事件
      *
      * @retval 1 wait comm event success 等待串口事件成功
      * @retval 0 wait comm event timeout 等待串口事件超时
@@ -165,6 +165,7 @@ private:
     int waitCommEventNative() override final;
 
 private:
+    bool m_waitCommEventPending = false;
     DWORD m_eventMask;
 
     OVERLAPPED m_overlapMonitor; ///< monitor overlapped
