@@ -73,8 +73,16 @@ int CSerialPortNativeSyncUnixBase::uartSet(int fd, int baudRate, itas109::Parity
 
     if (0 != baudRateConstant)
     {
-        cfsetispeed(&options, baudRateConstant);
-        cfsetospeed(&options, baudRateConstant);
+        if (cfsetispeed(&options, baudRateConstant) == -1)
+        {
+            perror("cfsetispeed failed");
+            return -1;
+        }
+        if (cfsetospeed(&options, baudRateConstant) == -1)
+        {
+            perror("cfsetospeed failed");
+            return -1;
+        }
     }
 
     // 设置校验位
